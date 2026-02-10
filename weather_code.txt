@@ -1,0 +1,2768 @@
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/Application.java ==========
+
+package com.moonsail.weather;
+
+import org.mybatis.spring.annotation.MapperScan;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.autoconfigure.freemarker.FreeMarkerAutoConfiguration;
+import org.springframework.context.annotation.ComponentScan;
+import org.springframework.scheduling.annotation.EnableScheduling;
+import org.springframework.transaction.annotation.EnableTransactionManagement;
+
+import java.util.TimeZone;
+
+@SpringBootApplication(exclude = {FreeMarkerAutoConfiguration.class})
+@EnableScheduling
+@ComponentScan("com.moonsail.**")
+@EnableTransactionManagement
+@MapperScan("com.moonsail.weather.mapper")
+public class Application {
+
+    public static void main(String[] args) {
+        // 设置JVM默认时区为东八区（北京时间）
+        TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
+        SpringApplication.run(Application.class, args);
+    }
+
+}
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/config/MinioConfig.java ==========
+
+package com.moonsail.weather.config;
+
+import io.minio.MinioClient;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+@Configuration
+public class MinioConfig {
+
+    // === 岸端 MinIO 配置 ===
+    @Value("${minio.remote.endpoint}")
+    private String remoteEndpoint;
+    @Value("${minio.remote.access-key}")
+    private String remoteAccessKey;
+    @Value("${minio.remote.secret-key}")
+    private String remoteSecretKey;
+
+    // === 本地 MinIO 配置 ===
+    @Value("${minio.local.endpoint}")
+    private String localEndpoint;
+    @Value("${minio.local.access-key}")
+    private String localAccessKey;
+    @Value("${minio.local.secret-key}")
+    private String localSecretKey;
+
+    /**
+     * 1. 岸端客户端 (用于拉取)
+     */
+    @Bean(name = "remoteMinioClient")
+    public MinioClient remoteMinioClient() {
+        return MinioClient.builder()
+                .endpoint(remoteEndpoint)
+                .credentials(remoteAccessKey, remoteSecretKey)
+                .build();
+    }
+
+    /**
+     * 2. 本地客户端 (用于存储)
+     */
+    @Bean(name = "localMinioClient")
+    public MinioClient localMinioClient() {
+        return MinioClient.builder()
+                .endpoint(localEndpoint)
+                .credentials(localAccessKey, localSecretKey)
+                .build();
+    }
+}
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/controller/MinioController.java ==========
+
+package com.moonsail.weather.controller;
+
+import com.moonsail.core.bean.Result;
+import com.moonsail.core.exception.ResultCodeEnum;
+import com.moonsail.weather.service.WeatherSyncManager;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@Slf4j
+@RestController
+@RequestMapping("/minio")
+public class MinioController {
+
+    @Autowired
+    WeatherSyncManager weatherSyncManager;
+
+    @Value("${weather.sync.remote-bucket}")
+    private String remoteBucket;
+
+    @Value("${weather.sync.local-bucket}")
+    private String localBucket;
+
+    @Value("${weather.sync.root-path}")
+    private String rootPath;
+
+    @Value("${weather.sync.enabled:true}")
+    private boolean syncEnabled;
+
+    /**
+     * 启动气象数据同步任务
+     * 从远端MinIO同步最新气象数据到本地，并解析存储到TDengine
+     */
+    @GetMapping("/sync")
+    public Result<String> sync() {
+        try {
+            log.info("开始执行气象数据同步任务");
+            // 使用配置文件中的参数
+            weatherSyncManager.syncAndProcess(remoteBucket, localBucket, rootPath, syncEnabled);
+            log.info("气象数据同步任务执行完成");
+            return Result.ok("气象数据同步任务执行完成");
+        } catch (Exception e) {
+            log.error("气象数据同步任务执行失败", e);
+            return Result.fail(ResultCodeEnum.UNKNOWN.getCode(), "同步任务执行失败: " + e.getMessage());
+        }
+    }
+}
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/controller/TileController.java ==========
+
+package com.moonsail.weather.controller;
+
+import com.moonsail.core.exception.CustomException;
+import com.moonsail.core.exception.ResultCodeEnum;
+import com.moonsail.weather.dto.TileDto;
+import com.moonsail.weather.entity.WeatherGridDataModel;
+import com.moonsail.weather.enums.WeatherType;
+import com.moonsail.weather.service.StyleRgbaRenderService;
+import com.moonsail.weather.service.TileWeatherService;
+import com.moonsail.weather.util.ParamValidatorUtil;
+import com.moonsail.weather.util.TileLonLatUtil;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.Parameter;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.CacheControl;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.concurrent.TimeUnit;
+
+/**
+ * @program: weather-ship
+ * @description: 瓦片接口
+ * @author: 席璐伟
+ * @create: 2025-11-25 10:58
+ **/
+@Tag(name = "瓦片接口")
+@RestController
+@RequestMapping("/tile")
+@Slf4j
+public class TileController {
+
+    @Autowired
+    private StyleRgbaRenderService rgbaRenderService;
+
+    @Autowired
+    private TileWeatherService tileWeatherService;
+
+    @Operation(summary = "根据传过来的xyz,返回一个rgba的图片")
+    @GetMapping("/{weatherType}/{z}/{x}/{y}")
+    public ResponseEntity<byte[]> getTileRgbaByXYZ(
+            @Parameter(description = "气象类型：wind，current，wave，swell，iceCurrent，iceAge，iceThickness，iceAreaFraction，temperature，relativeHumidity，pressure，visibility")
+            @PathVariable String weatherType,
+            @Parameter(description = "缩放层级，取值范围 [1-18]")
+            @PathVariable Integer z,
+            @Parameter(description = "X 坐标")
+            @PathVariable Integer x,
+            @Parameter(description = "Y 坐标")
+            @PathVariable Integer y,
+            @Parameter(description = "时间戳，格式为 yyyy-MM-dd HH:mm:ss")
+            @RequestParam String time) {
+
+        // 创建TileDto对象并设置参数
+        TileDto tileDto = new TileDto();
+        tileDto.setX(x);
+        tileDto.setY(y);
+        tileDto.setZ(z);
+        tileDto.setTime(time);
+        tileDto.setWeatherType(weatherType);
+
+        // 参数校验-----------由于数据库数据密度，z在10的级别下只会查询到一个点的数据，在6，7级别下勉强可以看到可以渲染出来的图片
+        if (tileDto.getTime() == null || tileDto.getTime().isEmpty()) {
+            throw new CustomException(ResultCodeEnum.PARAMS_CHECK_FAIL.getCode(), "时间不能为空");
+        }
+        if (!ParamValidatorUtil.isValidDateTimeFormat(tileDto.getTime())) {
+            throw new CustomException(ResultCodeEnum.PARAM_FORMAT_ERROR.getCode(), "时间格式错误");
+        }
+        if (tileDto.getZ() == null || tileDto.getX() == null || tileDto.getY() == null) {
+            throw new CustomException(ResultCodeEnum.PARAMS_CHECK_FAIL.getCode(), "XYZ参数不能为空");
+        }
+        if (tileDto.getZ() < 1 || tileDto.getZ() > 18) {
+            throw new CustomException(ResultCodeEnum.PARAMS_CHECK_FAIL.getCode(), "Z轴参数错误");
+        }
+        if ("x".equals(ParamValidatorUtil.validateXY(tileDto))) {
+            throw new CustomException(ResultCodeEnum.PARAMS_CHECK_FAIL.getCode(), "X轴参数错误");
+        }
+        if ("y".equals(ParamValidatorUtil.validateXY(tileDto))) {
+            throw new CustomException(ResultCodeEnum.PARAMS_CHECK_FAIL.getCode(), "Y轴参数错误");
+        }
+        if ("xy".equals(ParamValidatorUtil.validateXY(tileDto))) {
+            throw new CustomException(ResultCodeEnum.PARAMS_CHECK_FAIL.getCode(), "X轴Y轴参数错误");
+        }
+
+        // 气象数据类型
+        if (weatherType == null || weatherType.isEmpty()) {
+            throw new CustomException(ResultCodeEnum.PARAMS_CHECK_FAIL.getCode(), "气象类型不能为空");
+        }
+        boolean isValidWeatherType = true;
+        for (WeatherType e : WeatherType.values()) {
+            if (e.getTypeCode().equals(weatherType)) {
+                isValidWeatherType = false;
+                break;
+            }
+        }
+        if (isValidWeatherType) {
+            throw new CustomException(ResultCodeEnum.PARAMS_CHECK_FAIL.getCode(), "气象类型不匹配");
+        }
+
+
+        // 瓦片经纬度范围
+        log.info("开始转换瓦片Z,X,Y：{}，{}，{}.气象类型: {}.时间：{}", tileDto.getZ(),tileDto.getX(), tileDto.getY(),  weatherType, tileDto.getTime());
+        double[] tileBbox = TileLonLatUtil.tileToBbox(tileDto.getX(), tileDto.getY(), tileDto.getZ());
+        double lonMin = tileBbox[0], latMin = tileBbox[1];
+        double lonMax = tileBbox[2], latMax = tileBbox[3];
+
+        // 查询风场数据
+        WeatherGridDataModel weatherGridDataModel = tileWeatherService.queryWeatherData(lonMin, lonMax, latMin, latMax, tileDto);
+
+        byte[] imageData;
+        try {
+            log.info("开始渲染瓦片RGBA图片");
+            // 渲染瓦片RGBA图片
+            imageData = rgbaRenderService.renderRgbaTile(weatherGridDataModel, tileBbox);
+        } catch (Exception e) {
+            throw new CustomException(ResultCodeEnum.UNKNOWN.getCode(), "无法将 BufferedImage 转换为字节数组");
+        }
+
+        // 返回PNG字节流
+        return ResponseEntity.ok()
+                .contentType(MediaType.IMAGE_PNG)
+                .cacheControl(CacheControl.maxAge(1, TimeUnit.HOURS))
+                .body(imageData);
+
+    }
+
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/controller/WeatherController.java ==========
+
+package com.moonsail.weather.controller;
+
+import com.moonsail.core.bean.Result;
+import com.moonsail.weather.dto.WeatherDto;
+import com.moonsail.weather.entity.WeatherEntity;
+import com.moonsail.weather.service.WeatherService;
+import com.moonsail.weather.vo.WeatherVo;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.web.bind.annotation.*;
+
+/**
+ * @program: weather-ship
+ * @description: 气象接口
+ * @author: 席璐伟
+ * @create: 2025-11-24 15:59
+ **/
+@Tag(name = "气象接口")
+@RestController
+@RequestMapping("/weather")
+@Slf4j
+public class WeatherController {
+
+    @Autowired
+    private WeatherService weatherService;
+
+    /**
+     * 按经纬度查询对应时间的气象数据
+     */
+    @Operation(summary = "按经纬度查询对应时间的气象数据")
+    @PostMapping("/queryByLatLonTime")
+    public Result<WeatherVo> queryByLatLonTime(@RequestBody WeatherDto weatherDto){
+
+        log.info("按经纬度查询对应时间的气象数据：{}", weatherDto);
+        WeatherVo weatherVo = weatherService.queryByLatLonTime(weatherDto);
+
+        return Result.ok(weatherVo);
+    }
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/dto/TileDto.java ==========
+
+package com.moonsail.weather.dto;
+
+import lombok.Data;
+
+/**
+ * @program: weather-ship
+ * @description: 瓦片dto
+ * @author: 席璐伟
+ * @create: 2025-11-25 11:01
+ **/
+@Data
+public class TileDto {
+    private Integer x;
+    private Integer y;
+    private Integer z;
+    private String time;
+    private String weatherType;//天气类型
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/dto/WeatherDto.java ==========
+
+package com.moonsail.weather.dto;
+
+import io.swagger.v3.oas.annotations.media.Schema;
+import lombok.Data;
+
+/**
+ * @program: weather-ship
+ * @description: 气象dto
+ * @author: 席璐伟
+ * @create: 2025-11-24 16:05
+ **/
+@Data
+public class WeatherDto {
+
+    @Schema(description = "经度", example = "116.3975")
+    private Double lon;//经度
+
+    @Schema(description = "纬度", example = "39.9085")
+    private Double lat;//纬度
+
+    @Schema(description = "时间戳，格式为 yyyy-MM-dd HH:mm:ss", example = "2025-11-25 12:00:00")
+    private String time;// 时间
+
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/entity/Location.java ==========
+
+package com.moonsail.weather.entity;
+
+import lombok.AllArgsConstructor;
+import lombok.Data;
+
+/**
+ * @program: weather-ship
+ * @description: 位置
+ * @author: 席璐伟
+ * @create: 2025-11-28 13:36
+ **/
+@Data
+@AllArgsConstructor
+public class Location {
+    private Double lon;
+    private Double lat;
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/entity/WeatherEntity.java ==========
+
+package com.moonsail.weather.entity;
+
+import com.baomidou.mybatisplus.annotation.TableField;
+import com.baomidou.mybatisplus.annotation.TableName;
+import com.moonsail.orm.entity.BaseEntity;
+import lombok.Data;
+import lombok.EqualsAndHashCode;
+
+import java.awt.*;
+import java.sql.Timestamp;
+import java.util.Date;
+
+/**
+ * @program: weather-ship
+ * @description: 气象数据模型
+ * @author: 席璐伟
+ * @create: 2025-11-25 10:45
+ **/
+@Data
+@EqualsAndHashCode(callSuper = true)
+@TableName("original_data")
+public class WeatherEntity extends BaseEntity {
+
+    private static final long serialVersionUID = 1L;
+
+    /**
+     * 时间戳
+     */
+    @TableField(value = "ts")
+    private Timestamp ts;
+
+    @TableField(value = "location")
+    private String location;// 位置
+
+    @TableField(value = "latitude")
+    private Double latitude;// 纬度-0~90°
+
+    @TableField(value = "longitude")
+    private Double longitude;// 经度-0~180°
+
+    @TableField(value = "wind_u")
+    private Double windU;// 东西风速U分量
+
+    @TableField(value = "wind_v")
+    private Double windV;// 南北风速V分量
+
+    @TableField(value = "current_u")
+    private Double currentU;// 海流U分量
+
+    @TableField(value = "current_v")
+    private Double currentV;// 海流V分量
+
+    @TableField(value = "wave_direction")
+    private Double waveDirection;// 海浪方向
+
+    @TableField(value = "wave_height")
+    private Double waveHeight;// 海浪高度
+
+    @TableField(value = "swell_direction")
+    private Double swellDirection;// 浪向
+
+    @TableField(value = "swell_height")
+    private Double swellHeight;// 浪高
+
+    @TableField(value = "ice_current_u")
+    private Double iceCurrent_u;// 冰流U分量
+
+    @TableField(value = "ice_current_v")
+    private Double iceCurrent_v;// 冰流V分量
+
+    @TableField(value = "ice_age")
+    private Double iceAge;// 冰龄
+
+    @TableField(value = "ice_thickness")
+    private Double iceThickness;// 冰厚
+
+    @TableField(value = "ice_area_fraction")
+    private Double iceAreaFraction;// 冰面积
+
+    @TableField(value = "temperature")
+    private Double temperature;// 温度
+
+    @TableField(value = "relative_humidity")
+    private Double relativeHumidity;// 相对湿度
+
+    @TableField(value = "pressure")
+    private Double pressure;// 气压
+
+    @TableField(value = "visibility")
+    private Double visibility;// 能见度
+
+    /**
+     * 表名tag(映射网格)
+     */
+    @TableField(value = "grid_10x10")
+    private String grid_10x10;
+
+
+}
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/entity/WeatherGridDataModel.java ==========
+
+package com.moonsail.weather.entity;
+
+import com.moonsail.weather.vo.WeatherTypeTwoDimensionVo;
+import lombok.Data;
+import java.util.List;
+
+/**
+ * 时序数据库查询结果模型（适配点数据格式）
+ * 包含：原始点数据列表 + 网格化后的数组（供渲染使用）
+ */
+@Data
+public class WeatherGridDataModel {
+    // 原始点数据列表
+    private List<WeatherTypeTwoDimensionVo> pointDataList;
+
+    // 网格化后的数据（与原模型一致，供渲染逻辑使用）
+    private float[] lats;     // 纬度数组（北→南排序）
+    private float[] lons;     // 经度数组（0~1800°排序）
+    private float[][] u10;    // 网格化后的U分量（二维数组）
+    private float[][] v10;    // 网格化后的V分量（二维数组）
+
+    // 计算瓦片内u/v的min/max（完全复用原逻辑，无需修改）
+    public float getUTileMin(double[] tileBbox) {
+        return calculateMinMax(tileBbox, true, true);
+    }
+
+    public float getUTileMax(double[] tileBbox) {
+        return calculateMinMax(tileBbox, true, false);
+    }
+
+    public float getVTileMin(double[] tileBbox) {
+        return calculateMinMax(tileBbox, false, true);
+    }
+
+    public float getVTileMax(double[] tileBbox) {
+        return calculateMinMax(tileBbox, false, false);
+    }
+
+    // 以下为复用原逻辑的辅助方法（无修改）
+    private float calculateMinMax(double[] tileBbox, boolean isU, boolean isMin) {
+        if (u10 == null || u10.length == 0 || u10[0].length == 0) {
+            return isMin ? (float) getGlobalMin(isU) : (float) getGlobalMax(isU);
+        }
+
+        double lonWest = tileBbox[0], latSouth = tileBbox[1];
+        double lonEast = tileBbox[2], latNorth = tileBbox[3];
+        float result = isMin ? Float.MAX_VALUE : -Float.MAX_VALUE;
+
+        int gridHeight = u10.length;
+        int gridWidth = u10[0].length;
+        float latMin = lats[lats.length - 1];
+        float latMax = lats[0];
+        float lonMin = lons[0];
+        float lonMax = lons[lons.length - 1];
+
+        float lonPerPixel = (gridWidth > 1) ? (lonMax - lonMin) / (gridWidth - 1) : 0;
+        float latPerPixel = (gridHeight > 1) ? (latMax - latMin) / (gridHeight - 1) : 0;
+
+        if (lonPerPixel <= 0 || latPerPixel <= 0) {
+            return isMin ? (float) getGlobalMin(isU) : (float) getGlobalMax(isU);
+        }
+
+        double lonWest360 = lonWest % 360;
+        double lonEast360 = lonEast % 360;
+        int y0 = (int) Math.floor((latMax - latNorth) / latPerPixel);
+        int y1 = (int) Math.ceil((latMax - latSouth) / latPerPixel);
+        int yStart = Math.max(0, Math.min(gridHeight - 1, Math.min(y0, y1)));
+        int yEnd = Math.max(0, Math.min(gridHeight - 1, Math.max(y0, y1)));
+
+        int x0 = (int) Math.floor((lonWest360 - lonMin) / lonPerPixel);
+        int x1 = (int) Math.ceil((lonEast360 - lonMin) / lonPerPixel);
+        x0 = Math.max(0, Math.min(gridWidth - 1, x0));
+        x1 = Math.max(0, Math.min(gridWidth - 1, x1));
+
+        for (int y = yStart; y <= yEnd; y++) {
+            for (int x = 0; x < gridWidth; x++) {
+                if (x0 <= x1 && (x < x0 || x > x1)) continue;
+                if (x0 > x1 && x >= x1 && x <= x0) continue;
+
+                float value = isU ? u10[y][x] : v10[y][x];
+                if (Float.isNaN(value)) continue;
+
+                if (isMin) {
+                    result = Math.min(result, value);
+                } else {
+                    result = Math.max(result, value);
+                }
+            }
+        }
+
+        if (result == (isMin ? Float.MAX_VALUE : -Float.MAX_VALUE)) {
+            result = isMin ? (float) getGlobalMin(isU) : (float) getGlobalMax(isU);
+        }
+        return result;
+    }
+
+    private double getGlobalMin(boolean isU) {
+        if (u10 == null || u10.length == 0) return 0;
+        float[][] data = isU ? u10 : v10;
+
+        double min = Double.MAX_VALUE;
+        for (float[] row : data) {
+            for (float value : row) {
+                if (!Float.isNaN(value)) {
+                    min = Math.min(min, value);
+                }
+            }
+        }
+        return min == Double.MAX_VALUE ? 0 : min;
+    }
+
+    private double getGlobalMax(boolean isU) {
+        if (u10 == null || u10.length == 0) return 0;
+        float[][] data = isU ? u10 : v10;
+
+        double max = -Double.MAX_VALUE;
+        for (float[] row : data) {
+            for (float value : row) {
+                if (!Float.isNaN(value)) {
+                    max = Math.max(max, value);
+                }
+            }
+        }
+        return max == -Double.MAX_VALUE ? 0 : max;
+    }
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/entity/WeatherScalarData.java ==========
+
+package com.moonsail.weather.entity;
+
+import lombok.AllArgsConstructor;
+import lombok.Data;
+
+/**
+ * @program: weather-ship
+ * @description: 气象标量数据
+ * @author: 席璐伟
+ * @create: 2025-12-08 14:02
+ **/
+@Data
+public class WeatherScalarData {
+    private Double height;//速度
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/entity/WeatherVectorData.java ==========
+
+package com.moonsail.weather.entity;
+
+import lombok.AllArgsConstructor;
+import lombok.Data;
+
+/**
+ * @program: weather-ship
+ * @description: 气象矢量数据
+ * @author: 席璐伟
+ * @create: 2025-11-28 11:50
+ **/
+@Data
+@AllArgsConstructor
+public class WeatherVectorData {
+    private Double speed;//速度
+    private Double direction;//方向
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/enums/WeatherType.java ==========
+
+package com.moonsail.weather.enums;
+
+import java.util.Arrays;
+
+/**
+ * @program: weather-ship
+ * @description: 气象类型
+ * @author: 席璐伟
+ * @create: 2025-11-28 14:57
+ **/
+public enum WeatherType {
+
+    WIND("wind", "风", "wind_u", "wind_v"),
+    CURRENT("current", "水流", "current_u", "current_v"),
+    WAVE("wave", "海浪", "wave_height", "wave_direction"),
+    SWELL("swell", "涌浪", "swell_height", "swell_direction"),
+    ICE_CURRENT("iceCurrent", "冰流", "ice_current_u", "ice_current_v"),
+    ICE_AGE("iceAge", "冰龄", "ice_age",""),
+    ICE_THICKNESS("iceThickness", "冰厚", "ice_thickness",""),
+    ICE_AREA_FRACTION("iceAreaFraction", "冰面积", "ice_area_fraction",""),
+    TEMPERATURE("temperature", "温度", "temperature",""),
+    RELATIVE_HUMIDITY("relativeHumidity", "相对湿度", "relative_humidity",""),
+    PRESSURE("pressure", "气压", "pressure",""),
+    VISIBILITY("visibility", "能见度", "visibility","");
+
+
+    final String typeCode;// 类型编码
+    final String typeName;// 类型名称
+    final String uField;  // U分量字段名
+    final String vField;  // V分量字段名
+
+    WeatherType(String typeCode, String typeName, String uField, String vField) {
+        this.typeCode = typeCode;
+        this.typeName = typeName;
+        this.uField = uField;
+        this.vField = vField;
+    }
+
+    public String getTypeCode() {
+        return typeCode;
+    }
+
+    public String getTypeName() {
+        return typeName;
+    }
+    public String getUField() {
+        return uField;
+    }
+    public String getVField() {
+        return vField;
+    }
+
+    public static WeatherType fromCode(String code) {
+        return Arrays.stream(values())
+                .filter(t -> t.typeCode.equals(code))
+                .findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("没有找到对应的气象类型: " + code));
+    }
+
+    // 判断是否为标量数据（只有单一值，没有V分量）
+    public boolean isScalar() {
+        return this.vField == null || this.vField.isEmpty();
+    }
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/mapper/WeatherMapper.java ==========
+
+package com.moonsail.weather.mapper;
+
+import com.moonsail.orm.mapper.BaseMapperPlus;
+import com.moonsail.weather.entity.WeatherEntity;
+import com.moonsail.weather.vo.WeatherTypeTwoDimensionVo;
+import org.apache.ibatis.annotations.*;
+
+import java.util.List;
+import org.apache.ibatis.annotations.Insert;
+
+/**
+ * @program: weather-ship
+ * @description: 气象数据Mapper
+ * @author: 席璐伟
+ * @create: 2025-11-25 10:45
+ **/
+@Mapper
+public interface WeatherMapper extends BaseMapperPlus<WeatherEntity, WeatherEntity> {
+
+    @Select("select ts,latitude,longitude,wind_u,wind_v,current_u,current_v,wave_direction,wave_height,swell_direction,swell_height,ice_current_u,ice_current_v,ice_age,ice_thickness,ice_area_fraction,temperature,relative_humidity,pressure,visibility" +
+            " from original_data " +
+            "where ts between #{start} AND #{end} " +
+            "AND longitude BETWEEN #{lonMin} AND #{lonMax} " +
+            "AND latitude BETWEEN #{latMin} AND #{latMax}" +
+            "order by ts desc limit 1")
+    WeatherEntity queryLatLonByTime(@Param("start") String start,
+                                    @Param("end") String end,
+                                    @Param("lonMax") double lonMax,
+                                    @Param("lonMin") double lonMin,
+                                    @Param("latMax") double latMax,
+                                    @Param("latMin") double latMin);
+
+
+
+    /**
+     * 查询二维气象数据
+     * @param latMin
+     * @param latMax
+     * @param lonMin
+     * @param lonMax
+     * @param uField
+     * @param vField
+     * @return
+     */
+    @Select("SELECT latitude, longitude, " +
+            "${uField} AS weatherU, " +
+            "${vField} AS weatherV " +
+            "FROM original_data " +
+            "WHERE latitude BETWEEN #{latMin} AND #{latMax} " +
+            "AND longitude BETWEEN #{lonMin} AND #{lonMax} " +
+            "AND ts = #{time} " +
+            "ORDER BY ts ASC")
+    List<WeatherTypeTwoDimensionVo> queryTowByWeatherType(
+            @Param("uField") String uField,
+            @Param("vField") String vField,
+            @Param("latMin") double latMin,
+            @Param("latMax") double latMax,
+            @Param("lonMin") double lonMin,
+            @Param("lonMax") double lonMax,
+            @Param("time")  String time
+    );
+    /**
+     * 查询一维气象数据
+     * @param latMin
+     * @param latMax
+     * @param lonMin
+     * @param lonMax
+     * @param uField
+     * @return
+     */
+    @Select("SELECT latitude, longitude, " +
+            "${uField} AS weatherU " +
+            "FROM original_data " +
+            "WHERE latitude BETWEEN #{latMin} AND #{latMax} " +
+            "AND longitude BETWEEN #{lonMin} AND #{lonMax} " +
+            "AND ts = #{time} " +
+            "ORDER BY ts ASC")
+    List<WeatherTypeTwoDimensionVo> queryOneByWeatherType(
+            @Param("uField") String uField,
+            @Param("latMin") double latMin,
+            @Param("latMax") double latMax,
+            @Param("lonMin") double lonMin,
+            @Param("lonMax") double lonMax,
+            @Param("time")  String time
+    );
+
+
+    @Insert("${sql}")
+    void executeInsertSQL(@Param("sql") String sql);
+}
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/model/WeatherPoint.java ==========
+
+package com.moonsail.weather.model;
+
+import java.time.LocalDateTime;
+
+public record WeatherPoint(
+        LocalDateTime ts,   // 时间戳
+        String grid,
+        double longitude,   // 经度
+        double latitude,    // 纬度
+        float uValue,       // U分量 (海流东向速度)
+        float vValue        // V分量 (海流北向速度)
+) {}
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/service/impl/TileWeatherServiceImpl.java ==========
+
+package com.moonsail.weather.service.impl;
+
+import com.moonsail.core.exception.CustomException;
+import com.moonsail.core.exception.ResultCodeEnum;
+import com.moonsail.weather.dto.TileDto;
+import com.moonsail.weather.entity.WeatherGridDataModel;
+import com.moonsail.weather.enums.WeatherType;
+import com.moonsail.weather.mapper.WeatherMapper;
+import com.moonsail.weather.service.TileWeatherService;
+import com.moonsail.weather.util.DiscretePointConversionGridUtil;
+import com.moonsail.weather.vo.WeatherTypeTwoDimensionVo;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
+import java.util.List;
+
+/**
+ * @program: weather-ship
+ * @description: 瓦片获取气象数据服务
+ * @author: 席璐伟
+ * @create: 2025-11-26 18:00
+ **/
+@Service
+@Slf4j
+public class TileWeatherServiceImpl implements TileWeatherService {
+
+
+    @Autowired
+    private WeatherMapper weatherMapper;
+
+    @Override
+    public WeatherGridDataModel queryWeatherData(double lonMin, double lonMax, double latMin, double latMax, TileDto tileDto) {
+
+        String userTime = tileDto.getTime();
+
+        DateTimeFormatter inputFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+        LocalDateTime userDateTime = LocalDateTime.parse(userTime, inputFormatter);
+
+        // 截断到小时（去掉分钟和秒）
+        LocalDateTime hourTime = userDateTime.truncatedTo(ChronoUnit.HOURS);
+
+
+        // 格式化为数据库查询需要的格式
+        DateTimeFormatter dbFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS");
+        String time = hourTime.format(dbFormatter);
+
+        // 查询时序数据库-气象数据
+        log.info("查询经度范围：[{},{}]\n - 查询纬度范围：[{},{}]", lonMin, lonMax,latMin, latMax);
+        WeatherType type = WeatherType.fromCode(tileDto.getWeatherType());
+        List<WeatherTypeTwoDimensionVo> result;
+        if (type.isScalar()){
+            log.info("查询标量数据: {}", type.getTypeName());
+            result = weatherMapper.queryOneByWeatherType(
+                    type.getUField(),
+                    latMin, latMax, lonMin, lonMax, time
+            );
+        }else {
+            log.info("查询矢量数据: {}", type.getTypeName());
+            result = weatherMapper.queryTowByWeatherType(
+                    type.getUField(),
+                    type.getVField(),
+                    latMin, latMax, lonMin, lonMax,time
+            );
+        }
+
+        if (result == null || result.size() == 0) {
+            throw new CustomException(ResultCodeEnum.UNKNOWN.getCode(), "获取不到气象数据");
+        }
+
+        WeatherGridDataModel weatherGridDataModel = new WeatherGridDataModel();
+
+        // 离散点数据转换网格数据(渲染逻辑（最近邻采样、高斯平滑、头部编码）依赖「经纬度网格」)
+        DiscretePointConversionGridUtil.gridPointData(weatherGridDataModel,result);
+
+        return weatherGridDataModel;
+    }
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/service/impl/WeatherServiceImpl.java ==========
+
+package com.moonsail.weather.service.impl;
+
+import cn.hutool.core.date.DateUtil;
+import com.moonsail.core.exception.CustomException;
+import com.moonsail.core.exception.ResultCodeEnum;
+import com.moonsail.weather.dto.WeatherDto;
+import com.moonsail.weather.entity.Location;
+import com.moonsail.weather.entity.WeatherEntity;
+import com.moonsail.weather.entity.WeatherScalarData;
+import com.moonsail.weather.entity.WeatherVectorData;
+import com.moonsail.weather.enums.WeatherType;
+import com.moonsail.weather.mapper.WeatherMapper;
+import com.moonsail.weather.service.WeatherService;
+import com.moonsail.weather.util.ParamValidatorUtil;
+import com.moonsail.weather.util.VectorCalculatorUtil;
+import com.moonsail.weather.vo.WeatherVo;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+/**
+ * @program: weather-ship
+ * @description:
+ * @author: 席璐伟
+ * @create: 2025-11-25 10:45
+ **/
+@Service
+@Slf4j
+public class WeatherServiceImpl implements WeatherService {
+
+
+    @Autowired
+    private WeatherMapper weatherMapper;
+
+
+    /**
+     * 按经纬度查询对应时间的气象数据
+     */
+    @Override
+    public WeatherVo queryByLatLonTime(WeatherDto weatherDto) {
+
+        // 校验参数
+        if (weatherDto.getTime() == null || weatherDto.getTime().isEmpty()){
+            throw new CustomException(ResultCodeEnum.PARAMS_CHECK_FAIL.getCode(), "时间不能为空");
+        }
+        if (weatherDto.getLon() == null){
+            throw new CustomException(ResultCodeEnum.PARAMS_CHECK_FAIL.getCode(), "经度不能为空");
+        }
+        if (weatherDto.getLat() == null){
+            throw new CustomException(ResultCodeEnum.PARAMS_CHECK_FAIL.getCode(), "纬度不能为空");
+        }
+
+        if (!ParamValidatorUtil.isValidDateTimeFormat(weatherDto.getTime())){
+            throw new CustomException(ResultCodeEnum.PARAM_FORMAT_ERROR.getCode(), "时间格式错误");
+        }
+        if (weatherDto.getLat() < -90 || weatherDto.getLat() > 90){
+            throw new CustomException(ResultCodeEnum.PARAM_FORMAT_ERROR.getCode(), "纬度格式错误");
+        }
+        if (weatherDto.getLon() < -180 || weatherDto.getLon() > 180){
+            throw new CustomException(ResultCodeEnum.PARAM_FORMAT_ERROR.getCode(), "经度格式错误");
+        }
+
+
+        String start  = weatherDto.getTime()+".001";
+        String end  = weatherDto.getTime()+".999";
+
+        Double lonMax = weatherDto.getLon();
+        Double lonMin = weatherDto.getLon();
+        Double latMax = weatherDto.getLat();
+        Double latMin = weatherDto.getLat();
+
+        // 补全精度
+        if (!isValidDecimal(weatherDto.getLon())){
+            lonMax = weatherDto.getLat()+0.25;
+        }
+
+        if (!isValidDecimal(weatherDto.getLat())){
+            latMax = weatherDto.getLon()+0.25;
+        }
+
+
+        // 将字符串时间转换为适合数据库查询的格式
+        WeatherEntity weatherEntity = weatherMapper.queryLatLonByTime(start,end, lonMax, lonMin, latMax, latMin);
+
+        if (weatherEntity == null){
+            throw new CustomException(ResultCodeEnum.UNKNOWN.getCode(), "未找到匹配的气象数据");
+        }
+
+        // 封装数据
+        WeatherVo weatherVo = new WeatherVo();
+
+        weatherVo.setTime( DateUtil.format(weatherEntity.getTs(), "yyyy-MM-dd HH:mm:ss"));
+        weatherVo.setLocation(new Location(weatherEntity.getLongitude(), weatherEntity.getLatitude()));
+        if (weatherEntity.getWindU()!= null && weatherEntity.getWindV()!= null){
+            double speed = VectorCalculatorUtil.calculateSpeed(weatherEntity.getWindU(), weatherEntity.getWindV());
+            double direction = VectorCalculatorUtil.calculateDirection(weatherEntity.getWindU(), weatherEntity.getWindV(), WeatherType.WIND.getTypeCode());
+            weatherVo.setWind(new WeatherVectorData(speed, direction));
+        }
+
+        if (weatherEntity.getWaveHeight()!= null){
+            WeatherScalarData waveData = new WeatherScalarData();
+            waveData.setHeight(weatherEntity.getWaveHeight());
+            weatherVo.setWave(waveData);
+        }
+
+        if (weatherEntity.getSwellHeight()!= null){
+            WeatherScalarData swellData = new WeatherScalarData();
+            swellData.setHeight(weatherEntity.getSwellHeight());
+            weatherVo.setSwell(swellData);
+        }
+
+        if (weatherEntity.getCurrentU()!= null && weatherEntity.getCurrentV()!= null){
+            double speed = VectorCalculatorUtil.calculateSpeed(weatherEntity.getCurrentU(), weatherEntity.getCurrentV());
+            double direction = VectorCalculatorUtil.calculateDirection(weatherEntity.getCurrentU(), weatherEntity.getCurrentV(), WeatherType.CURRENT.getTypeCode());
+            weatherVo.setCurrent(new WeatherVectorData(speed, direction));
+        }
+
+        return weatherVo;
+    }
+
+    public boolean isValidDecimal(Double value) {
+        if (value == null) {
+            return false;
+        }
+        double decimalPart = value - Math.floor(value);
+        return decimalPart == 0 ||
+                Math.abs(decimalPart - 0.25) < 1e-10 ||
+                Math.abs(decimalPart - 0.5) < 1e-10 ||
+                Math.abs(decimalPart - 0.75) < 1e-10;
+    }
+}
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/service/LocalStorageService.java ==========
+
+package com.moonsail.weather.service;
+
+import com.moonsail.core.exception.CustomException;
+import com.moonsail.core.exception.ResultCodeEnum;
+import com.moonsail.weather.vo.MinioFileVO;
+import io.minio.*;
+import io.minio.messages.Item;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.stereotype.Service;
+
+import java.io.InputStream;
+import java.time.ZonedDateTime;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+@Slf4j
+@Service
+public class LocalStorageService {
+
+    private final MinioClient localMinioClient;
+
+    public LocalStorageService(@Qualifier("localMinioClient") MinioClient localMinioClient) {
+        this.localMinioClient = localMinioClient;
+    }
+
+    public List<MinioFileVO> findLatestFilesLocal(String bucketName, String rootPath) {
+        List<MinioFileVO> resultFileList = new ArrayList<>();
+        String validRoot = normalizePath(rootPath);
+        log.info("LocalStorageService --> 开始扫描本地最新文件...");
+
+        try {
+            List<String> categories = listDirectories(bucketName, validRoot);
+            for (String categoryPath : categories) {
+                if (categoryPath.startsWith("binary") || categoryPath.contains("/binary")) {
+                    continue;
+                }
+
+                try {
+                    String maxDateDir = findMaxDirectory(bucketName, categoryPath);
+                    if (maxDateDir == null) {
+                        continue;
+                    }
+
+                    String maxHourDir = findMaxDirectory(bucketName, maxDateDir);
+                    if (maxHourDir == null) {
+                        continue;
+                    }
+
+                    log.info("本地锁定 [{}] 最新批次: {}", categoryPath, maxHourDir);
+                    resultFileList.addAll(listFilesRecursive(bucketName, maxHourDir));
+                } catch (Exception e) {
+                    log.warn("本地扫描分类 [{}] 失败: {}", categoryPath, e.getMessage());
+                }
+            }
+        } catch (Exception e) {
+            log.error("扫描本地文件失败", e);
+        }
+        return resultFileList;
+    }
+
+    private List<String> listDirectories(String bucket, String prefix) throws Exception {
+        List<String> dirs = new ArrayList<>();
+        Iterable<Result<Item>> results = localMinioClient.listObjects(
+                ListObjectsArgs.builder().bucket(bucket).prefix(prefix).delimiter("/").build());
+        for (Result<Item> result : results) {
+            Item item = result.get();
+            if (item.isDir()) {
+                dirs.add(item.objectName());
+            }
+        }
+        return dirs;
+    }
+
+    private String findMaxDirectory(String bucket, String prefix) throws Exception {
+        List<String> subDirs = listDirectories(bucket, prefix);
+        if (subDirs.isEmpty()) {
+            return null;
+        }
+        subDirs.sort(Collections.reverseOrder());
+        return subDirs.get(0);
+    }
+
+    private List<MinioFileVO> listFilesRecursive(String bucket, String prefix) throws Exception {
+        List<MinioFileVO> files = new ArrayList<>();
+        Iterable<Result<Item>> results = localMinioClient.listObjects(
+                ListObjectsArgs.builder().bucket(bucket).prefix(prefix).recursive(true).build());
+        for (Result<Item> result : results) {
+            Item item = result.get();
+            if (!item.isDir()) {
+                files.add(convertItemToVO(item));
+            }
+        }
+        return files;
+    }
+
+    private MinioFileVO convertItemToVO(Item item) {
+        ZonedDateTime lastModified = null;
+        try { lastModified = item.lastModified(); } catch (Exception ignored) {}
+        return new MinioFileVO(item.objectName(), item.size(), item.etag(), item.isDir(), lastModified);
+    }
+
+    private String normalizePath(String path) {
+        if (path == null) {
+            return "";
+        }
+        if (path.startsWith("/")) {
+            path = path.substring(1);
+        }
+        if (!path.isEmpty() && !path.endsWith("/")) {
+            path = path + "/";
+        }
+        return path;
+    }
+
+    public boolean exists(String bucket, String fileName, long expectedSize) {
+        try {
+            StatObjectResponse stat = localMinioClient.statObject(
+                    StatObjectArgs.builder().bucket(bucket).object(fileName).build());
+            if (expectedSize > 0 && stat.size() != expectedSize) {
+                return false;
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public void uploadStream(String bucket, String fileName, InputStream stream, long objectSize, String contentType) {
+        try {
+            boolean found = localMinioClient.bucketExists(BucketExistsArgs.builder().bucket(bucket).build());
+            if (!found) {
+                localMinioClient.makeBucket(MakeBucketArgs.builder().bucket(bucket).build());
+            }
+
+            localMinioClient.putObject(PutObjectArgs.builder()
+                    .bucket(bucket).object(fileName).stream(stream, objectSize, -1)
+                    .contentType(contentType).build());
+            log.info("写入本地 MinIO: {}", fileName);
+        } catch (Exception e) {
+            throw new CustomException(ResultCodeEnum.UNKNOWN.getCode(), "写入本地失败: " + fileName, e);
+        }
+    }
+
+    public InputStream getLocalFileStream(String bucket, String fileName) {
+        try {
+            return localMinioClient.getObject(GetObjectArgs.builder().bucket(bucket).object(fileName).build());
+        } catch (Exception e) {
+            throw new CustomException(ResultCodeEnum.UNKNOWN.getCode(), "读取本地文件失败: " + fileName, e);
+        }
+    }
+}
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/service/RemoteSyncService.java ==========
+
+package com.moonsail.weather.service;
+
+import com.moonsail.core.exception.CustomException;
+import com.moonsail.core.exception.ResultCodeEnum;
+import com.moonsail.weather.vo.MinioFileVO;
+import io.minio.GetObjectArgs;
+import io.minio.ListObjectsArgs;
+import io.minio.MinioClient;
+import io.minio.Result;
+import io.minio.messages.Item;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.stereotype.Service;
+
+import java.io.InputStream;
+import java.time.ZonedDateTime;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+@Slf4j
+@Service
+public class RemoteSyncService {
+
+    private final MinioClient minioClient;
+
+    public RemoteSyncService(@Qualifier("remoteMinioClient") MinioClient minioClient) {
+        this.minioClient = minioClient;
+    }
+
+    public List<MinioFileVO> findLatestFilesForEachCategory(String bucketName, String rootPath) {
+        List<MinioFileVO> resultFileList = new ArrayList<>();
+        String validRoot = normalizePath(rootPath);
+
+        log.info("RemoteSyncService --> 开始智能扫描: 寻找每个分类的最新批次文件...");
+
+        try {
+            // 1. 获取根目录下的所有子目录（即分类，如 wind/, wave/）
+            List<String> categories = listDirectories(bucketName, validRoot);
+
+            for (String categoryPath : categories) {
+                if (categoryPath.startsWith("binary") || categoryPath.contains("/binary")) {
+                    log.info("跳过旧数据目录: {}", categoryPath);
+                    continue;
+                }
+
+                try {
+                    // 2. 在分类下找最大的日期目录 (例如 20251210)
+                    String maxDateDir = findMaxDirectory(bucketName, categoryPath);
+                    if (maxDateDir == null) {
+                        continue;
+                    }
+
+                    // 3. 在日期下找最大的小时目录 (例如 12)
+                    String maxHourDir = findMaxDirectory(bucketName, maxDateDir);
+                    if (maxHourDir == null) {
+                        continue;
+                    }
+
+                    log.info("锁定 [{}] 最新批次: {}", categoryPath, maxHourDir);
+
+                    // 4. 获取该最终目录下的所有文件 (全量 f000-f072)
+                    List<MinioFileVO> filesInBatch = listFilesRecursive(bucketName, maxHourDir);
+                    resultFileList.addAll(filesInBatch);
+
+                } catch (Exception e) {
+                    log.warn("扫描分类 [{}] 失败: {}", categoryPath, e.getMessage());
+                }
+            }
+
+        } catch (Exception e) {
+            throw new CustomException(ResultCodeEnum.UNKNOWN.getCode(), "扫描任务初始化失败: " + e.getMessage(), e);
+        }
+
+        log.info("扫描完成: 共发现 {} 个待同步文件", resultFileList.size());
+        return resultFileList;
+    }
+
+    private List<String> listDirectories(String bucket, String prefix) throws Exception {
+        List<String> dirs = new ArrayList<>();
+        Iterable<Result<Item>> results = minioClient.listObjects(
+                ListObjectsArgs.builder()
+                        .bucket(bucket)
+                        .prefix(prefix)
+                        .delimiter("/")
+                        .build()
+        );
+        for (Result<Item> result : results) {
+            Item item = result.get();
+            if (item.isDir()) {
+                dirs.add(item.objectName());
+            }
+        }
+        return dirs;
+    }
+
+    private String findMaxDirectory(String bucket, String prefix) throws Exception {
+        List<String> subDirs = listDirectories(bucket, prefix);
+        if (subDirs.isEmpty()) {
+            return null;
+        }
+        subDirs.sort(Collections.reverseOrder());
+        return subDirs.get(0);
+    }
+
+    private List<MinioFileVO> listFilesRecursive(String bucket, String prefix) throws Exception {
+        List<MinioFileVO> files = new ArrayList<>();
+        Iterable<Result<Item>> results = minioClient.listObjects(
+                ListObjectsArgs.builder()
+                        .bucket(bucket)
+                        .prefix(prefix)
+                        .recursive(true)
+                        .build()
+        );
+        for (Result<Item> result : results) {
+            Item item = result.get();
+            if (!item.isDir()) {
+                files.add(convertItemToVO(item));
+            }
+        }
+        return files;
+    }
+
+    public InputStream getFileStream(String bucketName, String objectName) {
+        try {
+            return minioClient.getObject(
+                    GetObjectArgs.builder()
+                            .bucket(bucketName)
+                            .object(objectName)
+                            .build()
+            );
+        } catch (Exception e) {
+            throw new CustomException(ResultCodeEnum.UNKNOWN.getCode(), "下载流失败: " + objectName, e);
+        }
+    }
+
+    private MinioFileVO convertItemToVO(Item item) {
+        ZonedDateTime lastModified = null;
+        try {
+            lastModified = item.lastModified();
+        } catch (Exception ignored) {
+        }
+        return new MinioFileVO(item.objectName(), item.size(), item.etag(), item.isDir(), lastModified);
+    }
+
+    private String normalizePath(String path) {
+        if (path == null) {
+            return "";
+        }
+        String p = path;
+        if (p.startsWith("/")) {
+            p = p.substring(1);
+        }
+        if (!p.isEmpty() && !p.endsWith("/")) {
+            p = p + "/";
+        }
+        return p;
+    }
+}
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/service/StyleRgbaRenderService.java ==========
+
+package com.moonsail.weather.service;
+
+import com.moonsail.weather.entity.WeatherGridDataModel;
+import com.moonsail.weather.util.StyleRgbaUtil;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+import java.awt.image.BufferedImage;
+import java.io.IOException;
+import javax.imageio.ImageIO;
+import java.awt.Color;
+
+/**
+ * 风格RGBA瓦片渲染服务（核心流程复刻）
+ */
+@Service
+@Slf4j
+public class StyleRgbaRenderService {
+
+    /**
+     * 气象数据→PRGBA瓦片（257x265 PNG）
+     * @param weatherGridDataModel 时序数据库查询的风场数据
+     * @param tileBbox 瓦片经纬度范围
+     * @return PNG字节流
+     */
+    public byte[] renderRgbaTile(WeatherGridDataModel weatherGridDataModel, double[] tileBbox) throws IOException {
+        // 1. 初始化257x265 RGBA图像（默认全透明）
+        BufferedImage image = new BufferedImage(
+                StyleRgbaUtil.WIDTH,
+                StyleRgbaUtil.HEIGHT,
+                BufferedImage.TYPE_INT_ARGB
+        );
+
+        log.info("开始渲染瓦片: {}", tileBbox);
+
+        // 2. 计算瓦片内u/v的min/max（用于归一化）
+        float uMin = weatherGridDataModel.getUTileMin(tileBbox);
+        float uMax = weatherGridDataModel.getUTileMax(tileBbox);
+        float vMin = weatherGridDataModel.getVTileMin(tileBbox);
+        float vMax = weatherGridDataModel.getVTileMax(tileBbox);
+        float uRange = uMax - uMin;
+        float vRange = vMax - vMin;
+
+        log.info("计算数据:uMin: {}, uMax: {}, vMin: {}, vMax: {}", uMin, uMax, vMin, vMax);
+
+        // 3. 渲染头部（前8行，重复编码后的第0行）
+        int[] headerRow = StyleRgbaUtil.encodeHeader(uMin, uMax, vMin, vMax);
+        for (int ty = 0; ty < StyleRgbaUtil.HEADER_ROWS; ty++) {
+            for (int tx = 0; tx < StyleRgbaUtil.WIDTH; tx++) {
+                image.setRGB(tx, ty, headerRow[tx]);
+            }
+        }
+
+        // 4. 渲染数据区（最近邻采样+编码）
+        float[] lats = weatherGridDataModel.getLats();
+        float[] lons = weatherGridDataModel.getLons();
+        float[][] u10 = weatherGridDataModel.getU10();
+        float[][] v10 = weatherGridDataModel.getV10();
+
+        for (int ty = StyleRgbaUtil.HEADER_ROWS; ty < StyleRgbaUtil.HEIGHT; ty++) {
+            int dataY = ty - StyleRgbaUtil.HEADER_ROWS; // 数据区行索引（0~256）
+            for (int tx = 0; tx < StyleRgbaUtil.WIDTH; tx++) {
+
+
+                // 最近邻采样获取u/v值
+                float[] uv = StyleRgbaUtil.nearestNeighborSample(
+                        tileBbox, lats, lons, u10, v10, tx, dataY
+                );
+
+                float uVal = uv[0], vVal = uv[1];
+
+                // 处理NaN/无效值：透明（[128,128,0,0]）
+                if (vRange==0){
+                    if (Float.isNaN(uVal)) {
+                        image.setRGB(tx, ty, new Color(128, 0, 0, 0).getRGB());
+                        continue;
+                    }
+                }else {
+                    if (Float.isNaN(uVal) || Float.isNaN(vVal)) {
+                        image.setRGB(tx, ty, new Color(128, 128, 0, 0).getRGB());
+                        continue;
+                    }
+                }
+
+                // 归一化到0-255（u→R，v→G，B=0）
+                int uNorm = uRange > 0 ? Math.round((uVal - uMin) / uRange * 255) : 0;
+                int vNorm = vRange > 0 ? Math.round((vVal - vMin) / vRange * 255) : 0;
+                int r = StyleRgbaUtil.clamp(uNorm);
+                int g = StyleRgbaUtil.clamp(vNorm);
+
+                // 写入像素（Alpha=255）
+                image.setRGB(tx, ty, new Color(r, g, 0, 255).getRGB());
+            }
+        }
+
+        // 5. 数据区高斯平滑
+        StyleRgbaUtil.gaussianSmooth(image);
+
+//        // 6. 转换为PNG字节流
+        return convertToByteArray(image);
+    }
+
+
+    private byte[] convertToByteArray(BufferedImage image) {
+        try (org.apache.commons.io.output.ByteArrayOutputStream baos = new org.apache.commons.io.output.ByteArrayOutputStream()) {
+            ImageIO.write(image, "PNG", baos);
+            return baos.toByteArray();
+        } catch (IOException e) {
+            throw new RuntimeException("无法将 BufferedImage 转换为字节数组", e);
+        }
+    }
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/service/TdEngineService.java ==========
+
+package com.moonsail.weather.service;
+
+import com.moonsail.weather.mapper.WeatherMapper;
+import com.moonsail.weather.model.WeatherPoint;
+import com.moonsail.weather.util.WeatherUtil;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+
+import java.time.format.DateTimeFormatter;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
+
+@Slf4j
+@Service
+public class TdEngineService {
+
+    private final WeatherMapper weatherMapper;
+    private static final DateTimeFormatter ISO_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS");
+
+    public TdEngineService(WeatherMapper weatherMapper) {
+        this.weatherMapper = weatherMapper;
+    }
+
+    public void insertBatch(String dataType, List<WeatherPoint> points) {
+        if (points == null || points.isEmpty()) {
+            return;
+        }
+
+        long start = System.currentTimeMillis();
+        Map<String, List<WeatherPoint>> groupedData = points.stream().collect(Collectors.groupingBy(p -> WeatherUtil.getGrid10x10(p.latitude(), p.longitude())));
+
+        AtomicInteger totalSuccess = new AtomicInteger(0);
+
+        groupedData.entrySet().parallelStream().forEach(entry -> {
+            String gridTag = entry.getKey();
+            List<WeatherPoint> batch = entry.getValue();
+            String tableName = WeatherUtil.getSubTableName(gridTag);
+
+            try {
+                int subBatchSize = 1000;
+                for (int i = 0; i < batch.size(); i += subBatchSize) {
+                    int end = Math.min(i + subBatchSize, batch.size());
+                    List<WeatherPoint> subList = batch.subList(i, end);
+
+                    String sql = buildSql(tableName, gridTag, dataType, subList);
+                    if (sql != null) {
+                        weatherMapper.executeInsertSQL(sql);
+                        totalSuccess.addAndGet(subList.size());
+                    }
+                }
+            } catch (Exception e) {
+                log.error("网格[{}]写入失败: {}", gridTag, e.getMessage());
+            }
+        });
+
+        long cost = System.currentTimeMillis() - start;
+        log.info("批次入库完成 | 类型: {} | 总点数: {} | 耗时: {} ms | 速度: {} points/sec", dataType, totalSuccess.get(), cost, (cost > 0 ? totalSuccess.get() * 1000L / cost : 0));
+    }
+
+    private String buildSql(String tableName, String tagValue, String dataType, List<WeatherPoint> points) {
+        String columns = determineColumns(dataType);
+        if (columns == null) {
+            return null;
+        }
+
+        StringBuilder sb = new StringBuilder(points.size() * 100);
+        sb.append("INSERT INTO ").append(tableName).append(" USING original_data TAGS ('").append(tagValue).append("') ").append("(").append(columns).append(") VALUES ");
+
+        boolean first = true;
+        for (WeatherPoint point : points) {
+            if (isInvalid(point.uValue()) && isInvalid(point.vValue())) {
+                continue;
+            }
+
+            if (!first) {
+                sb.append(", ");
+            }
+            appendValueFragment(sb, dataType, point);
+            first = false;
+        }
+
+        if (first) {
+            return null;
+        }
+        return sb.toString();
+    }
+
+    private String determineColumns(String dataType) {
+        String base = "ts, grid, location, latitude, longitude";
+
+        if (dataType.contains("wave")) return base + ", wave_height, wave_direction";
+        if (dataType.contains("swell")) return base + ", swell_height, swell_direction";
+        if (dataType.contains("current") && !dataType.contains("ice")) return base + ", current_u, current_v";
+        if (dataType.contains("wind") || dataType.contains("ori_wind")) return base + ", wind_u, wind_v";
+        if (dataType.contains("velocity")) return base + ", ice_current_u, ice_current_v";
+        if (dataType.contains("temperature") || dataType.equals("tmp"))
+            return base + ", temperature, relative_humidity";
+        if (dataType.contains("visibility")) return base + ", visibility, pressure";
+        if (dataType.contains("thickness")) return base + ", ice_thickness";
+        if (dataType.contains("fraction")) return base + ", ice_area_fraction";
+        if (dataType.contains("age")) return base + ", ice_age";
+
+        return null;
+    }
+
+    private void appendValueFragment(StringBuilder sb, String dataType, WeatherPoint point) {
+        sb.append("('").append(point.ts().format(ISO_FMT)).append("'");
+        sb.append(", '").append(point.grid()).append("'");
+        sb.append(", 'POINT(").append(point.longitude()).append(" ").append(point.latitude()).append(")'");
+        sb.append(", ").append(point.latitude());
+        sb.append(", ").append(point.longitude());
+
+        boolean isDoubleValue = dataType.contains("wave") || dataType.contains("swell") || (dataType.contains("current") && !dataType.contains("ice")) || dataType.contains("wind") || dataType.contains("velocity") || dataType.contains("ori_wind") || dataType.contains("temperature") || dataType.equals("tmp") || dataType.contains("visibility");
+
+        if (isDoubleValue) {
+            sb.append(", ");
+            appendFloat(sb, point.uValue());
+            sb.append(", ");
+            appendFloat(sb, point.vValue());
+        } else {
+            sb.append(", ");
+            appendFloat(sb, point.uValue());
+        }
+        sb.append(")");
+    }
+
+    private void appendFloat(StringBuilder sb, float val) {
+        if (Float.isNaN(val) || Float.isInfinite(val)) {
+            sb.append("NULL");
+        } else {
+            sb.append(val);
+        }
+    }
+
+    private boolean isInvalid(float val) {
+        return Float.isInfinite(val) || Math.abs(val + 9999.0) < 0.1;
+    }
+}
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/service/TileWeatherService.java ==========
+
+package com.moonsail.weather.service;
+
+import com.moonsail.weather.dto.TileDto;
+import com.moonsail.weather.entity.WeatherGridDataModel;
+
+/**
+ * @program: weather-ship
+ * @description: 瓦片获取气象数据服务
+ * @author: 席璐伟
+ * @create: 2025-11-26 17:59
+ **/
+public interface TileWeatherService {
+    WeatherGridDataModel queryWeatherData(double lonMin, double lonMax, double latMin, double latMax, TileDto tileDto);
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/service/WeatherDataProcessor.java ==========
+
+package com.moonsail.weather.service;
+
+import com.moonsail.core.exception.CustomException;
+import com.moonsail.core.exception.ResultCodeEnum;
+import com.moonsail.weather.model.WeatherPoint;
+import com.moonsail.weather.vo.MinioFileVO;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+import ucar.ma2.Array;
+import ucar.ma2.Index;
+import ucar.nc2.Variable;
+import ucar.nc2.dataset.NetcdfDataset;
+import ucar.nc2.dataset.NetcdfDatasets;
+
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+@Slf4j
+@Service
+public class WeatherDataProcessor {
+
+    @Autowired
+    private LocalStorageService localStorageService;
+    @Autowired
+    private TdEngineService tdEngineService;
+
+    private static final Pattern TIME_PATTERN = Pattern.compile("(\\d{8})[_/](\\d{2}).*?_f(\\d+)");
+    private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern("yyyyMMddHH");
+
+    public void processLocalWeatherFile(String localBucket, MinioFileVO fileVO) {
+        String fileName = fileVO.fileName();
+        log.info("WeatherDataProcessor --> 开始处理文件: {}", fileName);
+
+        File tempFile = null;
+        try {
+            try (InputStream in = localStorageService.getLocalFileStream(localBucket, fileName)) {
+                String suffix = fileName.contains(".") ? fileName.substring(fileName.lastIndexOf(".")) : ".tmp";
+                tempFile = File.createTempFile("weather_", suffix);
+                Files.copy(in, tempFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException e) {
+                throw new CustomException(ResultCodeEnum.UNKNOWN.getCode(), "文件下载失败: " + fileName, e);
+            }
+
+            try (NetcdfDataset ncfile = NetcdfDatasets.openDataset(tempFile.getAbsolutePath())) {
+                processNetCDF(ncfile, fileName);
+            } catch (IOException e) {
+                throw new CustomException(ResultCodeEnum.UNKNOWN.getCode(), "NetCDF库无法打开文件: " + fileName, e);
+            }
+
+        } catch (CustomException e) {
+            throw e;
+        } catch (Exception e) {
+            log.error("解析异常 [{}]: {}", fileName, e.getMessage(), e);
+        } finally {
+            if (tempFile != null && tempFile.exists()) {
+                try {
+                    Files.delete(tempFile.toPath());
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+
+    private void processNetCDF(NetcdfDataset ncfile, String originalFileName) throws Exception {
+        String dataType = extractDataType(originalFileName);
+
+        Variable var1 = null;
+        Variable var2 = null;
+
+        if (dataType.contains("wind") || dataType.contains("current") || dataType.contains("velocity") || dataType.contains("ori_wind")) {
+            var1 = findVariable(ncfile, new String[]{
+                    "u-component", "U_component", "u_wind", "UGRD", "u", "10u", "u10", "siu", "uice", "vxsi", "uo"
+            });
+            var2 = findVariable(ncfile, new String[]{
+                    "v-component", "V_component", "v_wind", "VGRD", "v", "10v", "v10", "siv", "vice", "vysi", "vo"
+            });
+        }
+        else if (dataType.contains("wave") || dataType.contains("swell")) {
+            var1 = findVariable(ncfile, new String[]{"height", "sights", "HTSGW", "SWELL", "VHM0"});
+            var2 = findVariable(ncfile, new String[]{"direction", "dir", "WVDIR", "DIRPW", "VMDR"});
+        }
+        else if (dataType.contains("tmp") || dataType.contains("temperature")) {
+            var1 = findVariable(ncfile, new String[]{"temp", "t2m", "TMP", "Temperature", "2T", "t", "t2"});
+            var2 = findVariable(ncfile, new String[]{"relative_humidity", "humidity", "rh", "r", "2r", "hur"});
+        }
+        else if (dataType.contains("visibility")) {
+            var1 = findVariable(ncfile, new String[]{"vis", "VIS", "visibility"});
+            var2 = findVariable(ncfile, new String[]{"pressure", "pres", "msl", "prmsl", "PRMSL", "sp"});
+        }
+        else {
+            var1 = findDataVariableGuess(ncfile);
+        }
+
+        if (var1 == null) {
+            String varList = ncfile.getVariables().stream().map(Variable::getFullName).toList().toString();
+            throw new CustomException(ResultCodeEnum.UNKNOWN.getCode(),
+                    String.format("未找到匹配变量! 文件: [%s], 类型: [%s]。现有变量: %s", originalFileName, dataType, varList));
+        }
+
+        log.info("变量映射: Type={} -> Var1=[{}] {}", dataType, var1.getFullName(), (var2 != null ? ", Var2=[" + var2.getFullName() + "]" : ""));
+
+        // 读取数据
+        Array data1 = readFirstSlice(var1);
+        Array data2 = (var2 != null) ? readFirstSlice(var2) : null;
+
+        GridCoords gridCoords = extractGridCoords(ncfile);
+        LocalDateTime validTime = parseTimeFromFilename(originalFileName);
+
+        if (originalFileName.contains("ice-age") || dataType.contains("age")) {
+            validTime = validTime.withHour(0).withMinute(0).withSecond(0).withNano(0);
+        }
+
+        List<WeatherPoint> points = new ArrayList<>();
+        int height = (int) data1.getShape()[0];
+        int width = (int) data1.getShape()[1];
+        Index idx1 = data1.getIndex();
+        Index idx2 = (data2 != null) ? data2.getIndex() : null;
+
+        for (int i = 0; i < height; i++) {
+            for (int j = 0; j < width; j++) {
+                float v1 = data1.getFloat(idx1.set(i, j));
+                float v2 = (data2 != null) ? data2.getFloat(idx2.set(i, j)) : 0.0f;
+
+                if (isValid(v1)) {
+                    double lat = gridCoords.getLat(i);
+                    double lon = gridCoords.getLon(j);
+                    String gridKey = String.format("%.4f,%.4f", lon, lat);
+
+                    points.add(new WeatherPoint(validTime, gridKey, lon, lat, v1, v2));
+                }
+            }
+        }
+
+        log.info("[入库中] 文件: {}, 预测时间: {}, 待入库点数: {}", originalFileName, validTime, points.size());
+        tdEngineService.insertBatch(dataType, points);
+    }
+
+    private LocalDateTime parseTimeFromFilename(String filename) {
+        Matcher matcher = TIME_PATTERN.matcher(filename);
+        if (matcher.find()) {
+            try {
+                String dateStr = matcher.group(1);
+                String hourStr = matcher.group(2);
+                String offsetStr = matcher.group(3);
+                LocalDateTime baseTime = LocalDateTime.parse(dateStr + hourStr, DATE_FMT);
+                int forecastHours = Integer.parseInt(offsetStr);
+                return baseTime.plusHours(forecastHours);
+            } catch (Exception e) {
+                log.error("文件名时间格式错误: {}", filename, e);
+                throw new CustomException(ResultCodeEnum.UNKNOWN.getCode(), "文件名时间解析失败: " + filename);
+            }
+        }
+        throw new CustomException(ResultCodeEnum.UNKNOWN.getCode(), "文件名未包含标准预测时间格式(YYYYMMDD...fXXX): " + filename);
+    }
+
+    private Array readFirstSlice(Variable v) throws Exception {
+        int rank = v.getRank();
+        int[] shape = v.getShape();
+        int[] origin = new int[rank];
+        int[] size = new int[rank];
+        for (int i = 0; i < rank; i++) {
+            if (i >= rank - 2) {
+                size[i] = shape[i];
+            } else {
+                size[i] = 1;
+            }
+        }
+        return v.read(origin, size).reduce();
+    }
+
+    private static class GridCoords {
+        double startLat, startLon, stepLat, stepLon;
+
+        double getLat(int i) {
+            return startLat + (i * stepLat);
+        }
+
+        double getLon(int j) {
+            double l = startLon + (j * stepLon);
+            return l > 180 ? l - 360 : l;
+        }
+    }
+
+    private GridCoords extractGridCoords(NetcdfDataset nc) {
+        GridCoords coords = new GridCoords();
+        coords.startLat = -80.0;
+        coords.stepLat = 0.25;
+        coords.startLon = 0.0;
+        coords.stepLon = 0.25;
+        try {
+            Variable latVar = findVariable(nc, new String[]{"lat", "latitude"});
+            Variable lonVar = findVariable(nc, new String[]{"lon", "longitude"});
+            if (latVar != null && lonVar != null) {
+                Array latArr = latVar.read();
+                Array lonArr = lonVar.read();
+                coords.startLat = latArr.getDouble(0);
+                coords.startLon = lonArr.getDouble(0);
+                if (latArr.getSize() > 1) {
+                    coords.stepLat = latArr.getDouble(1) - latArr.getDouble(0);
+                }
+                if (lonArr.getSize() > 1) {
+                    coords.stepLon = lonArr.getDouble(1) - lonArr.getDouble(0);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return coords;
+    }
+
+    private Variable findVariable(NetcdfDataset nc, String[] keywords) {
+        for (Variable v : nc.getVariables()) {
+            String name = v.getShortName();
+            String lowerName = name.toLowerCase();
+            String desc = (v.getDescription() != null) ? v.getDescription().toLowerCase() : "";
+            for (String key : keywords) {
+                boolean isMatch;
+                if (key.length() <= 3) {
+                    isMatch = lowerName.equals(key.toLowerCase());
+                } else {
+                    isMatch = lowerName.contains(key.toLowerCase()) || desc.contains(key.toLowerCase());
+                }
+                if (isMatch) {
+                    return v;
+                }
+            }
+        }
+        return null;
+    }
+
+    private Variable findDataVariableGuess(NetcdfDataset nc) {
+        for (Variable v : nc.getVariables()) {
+            if (v.getRank() >= 2) {
+                String name = v.getShortName().toLowerCase();
+                if (!name.contains("lat") && !name.contains("lon") && !name.contains("time")) {
+                    return v;
+                }
+            }
+        }
+        return null;
+    }
+
+    private boolean isValid(float val) {
+        if (Float.isNaN(val) || Float.isInfinite(val)) {
+            return false;
+        }
+        if (Math.abs(val) > 1.0e10) {
+            return false;
+        }
+        return !(val < -1000);
+    }
+
+    private String extractDataType(String fileName) {
+        String cleanName = fileName.startsWith("/") ? fileName.substring(1) : fileName;
+        String[] parts = cleanName.split("/");
+        if (parts.length > 0) {
+            if (!"binary".equals(parts[0])) {
+                return parts[0];
+            } else if (parts.length > 1) {
+                return parts[1];
+            }
+        }
+        return "unknown";
+    }
+}
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/service/WeatherService.java ==========
+
+package com.moonsail.weather.service;
+
+import com.moonsail.weather.dto.WeatherDto;
+import com.moonsail.weather.entity.WeatherEntity;
+import com.moonsail.weather.vo.WeatherVo;
+
+/**
+ * @program: weather-ship
+ * @description:
+ * @author: 席璐伟
+ * @create: 2025-11-24 16:13
+ **/
+public interface WeatherService {
+    WeatherVo queryByLatLonTime(WeatherDto weatherDto);
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/service/WeatherSyncManager.java ==========
+
+package com.moonsail.weather.service;
+
+import com.moonsail.weather.vo.MinioFileVO;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+
+import java.io.InputStream;
+import java.util.List;
+
+@Slf4j
+@Service
+public class WeatherSyncManager {
+
+    private final RemoteSyncService remoteSyncService;
+    private final LocalStorageService localStorageService;
+    private final WeatherDataProcessor weatherDataProcessor;
+
+    public WeatherSyncManager(RemoteSyncService remoteSyncService,
+                              LocalStorageService localStorageService,
+                              WeatherDataProcessor weatherDataProcessor) {
+        this.remoteSyncService = remoteSyncService;
+        this.localStorageService = localStorageService;
+        this.weatherDataProcessor = weatherDataProcessor;
+    }
+
+    /**
+     * 执行同步与处理任务
+     * @param syncEnabled true=从远端同步并处理; false=仅处理本地已有文件
+     */
+    public void syncAndProcess(String remoteBucket, String localBucket, String rootPath, boolean syncEnabled) {
+        if (syncEnabled) {
+            log.info("=== 启动 [全量同步模式]: 扫描远端 -> 下载 -> 解析 -> 入库 ===");
+            processWithRemoteSync(remoteBucket, localBucket, rootPath);
+        } else {
+            log.info("=== 启动 [本地处理模式]: 扫描本地 -> 解析 -> 入库 (跳过下载) ===");
+            processLocalOnly(localBucket, rootPath);
+        }
+        log.info("=== 任务执行完成 ===");
+    }
+
+    /**
+     * 模式A: 远端同步模式
+     */
+    private void processWithRemoteSync(String remoteBucket, String localBucket, String rootPath) {
+        // 1. 扫描远端
+        List<MinioFileVO> targetFiles = remoteSyncService.findLatestFilesForEachCategory(remoteBucket, rootPath);
+        log.info("远端发现文件数: {}", targetFiles.size());
+
+        // 2. 遍历处理 (下载 + 解析)
+        for (MinioFileVO file : targetFiles) {
+            try {
+                downloadAndParse(remoteBucket, localBucket, file);
+            } catch (Exception e) {
+                log.error("文件处理中断 [{}]: {}", file.fileName(), e.getMessage());
+            }
+        }
+    }
+
+    /**
+     * 模式B: 纯本地模式
+     */
+    private void processLocalOnly(String localBucket, String rootPath) {
+        // 1. 扫描本地 (使用新加的方法)
+        List<MinioFileVO> localFiles = localStorageService.findLatestFilesLocal(localBucket, rootPath);
+        log.info("本地发现文件数: {}", localFiles.size());
+
+        for (MinioFileVO file : localFiles) {
+            try {
+                weatherDataProcessor.processLocalWeatherFile(localBucket, file);
+            } catch (Exception e) {
+                log.error("本地文件解析中断 [{}]: {}", file.fileName(), e.getMessage());
+            }
+        }
+    }
+
+    /**
+     * 下载并解析的原子操作
+     */
+    private void downloadAndParse(String remoteBucket, String localBucket, MinioFileVO file) {
+        String fileName = file.fileName();
+        long size = file.size();
+
+        // 1. 检查本地是否存在
+        boolean exists = localStorageService.exists(localBucket, fileName, size);
+
+        if (exists) {
+            log.info("跳过下载 (本地已存在): {}", fileName);
+        } else {
+            log.info("开始下载: {}", fileName);
+            try (InputStream remoteStream = remoteSyncService.getFileStream(remoteBucket, fileName)) {
+                localStorageService.uploadStream(localBucket, fileName, remoteStream, size, "application/octet-stream");
+                log.info("下载完成: {}", fileName);
+            } catch (Exception e) {
+                log.error("下载失败: {}", fileName, e);
+                return;
+            }
+        }
+
+        // 3. 解析并入库
+        weatherDataProcessor.processLocalWeatherFile(localBucket, file);
+    }
+}
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/task/WeatherDataSyncTask.java ==========
+
+package com.moonsail.weather.task;
+
+import com.moonsail.weather.service.WeatherSyncManager;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+
+@Slf4j
+@Component
+public class WeatherDataSyncTask {
+
+    @Autowired
+    private WeatherSyncManager weatherSyncManager;
+
+    @Value("${weather.sync.remote-bucket}")
+    private String remoteBucket;
+
+    @Value("${weather.sync.local-bucket}")
+    private String localBucket;
+
+    @Value("${weather.sync.root-path}")
+    private String rootPath;
+
+    @Value("${weather.sync.enabled:true}")
+    private boolean syncEnabled;
+
+    /**
+     * 定时任务
+     */
+    @Scheduled(cron = "0 0 1,4,7,10,13,16,19,22 * * ?")
+    public void syncWeatherData() {
+        log.info("定时任务触发 (SyncEnabled={})", syncEnabled);
+        try {
+            long start = System.currentTimeMillis();
+
+            weatherSyncManager.syncAndProcess(remoteBucket, localBucket, rootPath, syncEnabled);
+
+            long duration = System.currentTimeMillis() - start;
+            log.info("定时任务执行结束，耗时: {} ms", duration);
+        } catch (Exception e) {
+            log.error("定时任务执行异常", e);
+        }
+    }
+}
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/util/DiscretePointConversionGridUtil.java ==========
+
+package com.moonsail.weather.util;
+
+import com.moonsail.weather.entity.WeatherGridDataModel;
+import com.moonsail.weather.vo.WeatherTypeTwoDimensionVo;
+
+import java.util.*;
+import java.util.stream.*;
+
+/**
+ * @program: weather-ship
+ * @description: 离散点数据转换网格数据
+ * @author: 席璐伟
+ * @create: 2025-11-27 10:37
+ **/
+public class DiscretePointConversionGridUtil {
+    public static void gridPointData(WeatherGridDataModel result, List<WeatherTypeTwoDimensionVo> pointDataList) {
+
+        if (pointDataList == null || pointDataList.isEmpty()) {
+            result.setLats(new float[0]);
+            result.setLons(new float[0]);
+            result.setU10(new float[0][0]);
+            result.setV10(new float[0][0]);
+            return;
+        }
+
+        // 1. 提取唯一纬度（北→南）和经度（从小到大）
+        Set<Double> latSet = pointDataList.stream()
+                .filter(p -> p.getLatitude() != null)
+                .map(WeatherTypeTwoDimensionVo::getLatitude)
+                .collect(Collectors.toSet());
+        List<Double> latList = latSet.stream()
+                .sorted(Collections.reverseOrder()) // 北→南：纬度从大到小
+                .collect(Collectors.toList());
+
+        Set<Double> lonSet = pointDataList.stream()
+                .filter(p -> p.getLongitude() != null)
+                .map(WeatherTypeTwoDimensionVo::getLongitude)
+                .collect(Collectors.toSet());
+        List<Double> lonList = lonSet.stream()
+                .sorted()
+                .collect(Collectors.toList());
+
+
+        // 2. 构建网格坐标数组 + 经纬度→索引映射
+        float[] lats = new float[latList.size()];
+        float[] lons = new float[lonList.size()];
+        Map<Double, Integer> latIndexMap = new HashMap<>();
+        Map<Double, Integer> lonIndexMap = new HashMap<>();
+
+        for (int i = 0; i < latList.size(); i++) {
+            double latVal = latList.get(i);   // 使用原始 Double
+            lats[i] = (float) latVal;
+            latIndexMap.put(latVal, i);       // key 也是原始 Double
+        }
+
+        for (int i = 0; i < lonList.size(); i++) {
+            double lonVal = lonList.get(i);
+            lons[i] = (float) lonVal;
+            lonIndexMap.put(lonVal, i);
+        }
+
+        // 3. 初始化网格数组（行=纬度数，列=经度数），全部 NaN
+        int gridHeight = lats.length;
+        int gridWidth = lons.length;
+        float[][] u10 = new float[gridHeight][gridWidth];
+        float[][] v10 = new float[gridHeight][gridWidth];
+
+        for (float[] row : u10) Arrays.fill(row, Float.NaN);
+        for (float[] row : v10) Arrays.fill(row, Float.NaN);
+
+        // 4. 将点数据映射到网格（null → 保持 NaN）
+        for (WeatherTypeTwoDimensionVo point : pointDataList) {
+            if (point.getLatitude() == null || point.getLongitude() == null) {
+                continue;
+            }
+
+            Integer yIndex = latIndexMap.get(point.getLatitude());
+            Integer xIndex = lonIndexMap.get(point.getLongitude());
+            if (yIndex == null || xIndex == null) {
+                continue; // 理论上不会发生，留作安全保护
+            }
+
+            if (point.getWeatherU() != null) {
+                u10[yIndex][xIndex] = point.getWeatherU().floatValue();
+            }
+            if (point.getWeatherV() != null) {
+                v10[yIndex][xIndex] = point.getWeatherV().floatValue();
+            }
+            // 若 current_u / current_v 为 null，则保持 NaN（表示无数据）
+        }
+
+        // 6. 写回结果模型，供渲染使用
+        result.setLats(lats);
+        result.setLons(lons);
+        result.setU10(u10);
+        result.setV10(v10);
+    }
+
+
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/util/ParamValidatorUtil.java ==========
+
+package com.moonsail.weather.util;
+
+import com.moonsail.weather.dto.TileDto;
+
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+
+/**
+ * @program: weather-ship
+ * @description: 参数校验工具
+ * @author: 席璐伟
+ * @create: 2025-11-28 14:30
+ **/
+public class ParamValidatorUtil {
+
+    // 业务限制：Z的最小/最大值
+    private static final int MIN_Z = 1;
+    private static final int MAX_Z = 18;
+
+    /**
+     * 校验时间格式
+     *
+     * @param dateTimeStr 时间字符串
+     * @return true/false
+     */
+    public  static boolean isValidDateTimeFormat(String dateTimeStr) {
+        if (dateTimeStr == null || dateTimeStr.isEmpty()) {
+            return false;
+        }
+        try {
+            DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+            LocalDateTime.parse(dateTimeStr, formatter);
+            return true;
+        } catch (DateTimeParseException e) {
+            return false;
+        }
+    }
+
+    /**
+     * 验证XYZ参数，返回非法标识（空字符串=合法）
+     * @param tileDto 瓦片参数
+     * @return 非法标识：z→Z不合法；x→X不合法；y→Y不合法；xy→XY都不合法；""→全合法
+     */
+    public static String validateXY(TileDto tileDto) {
+
+        int z = tileDto.getZ();
+        int x = tileDto.getX();
+        int y = tileDto.getY();
+
+
+        // 1. 校验Z：不满足直接返回"z"
+        if (z < MIN_Z || z > MAX_Z) {
+            return "z";
+        }
+
+        // 2. 计算当前Z级下X/Y的最大允许值（2^Z - 1，位运算无精度误差）
+        long maxXY = (1L << z) - 1;
+        boolean xInvalid = false;
+        boolean yInvalid = false;
+
+        // 3. 校验X：非负 + 不超出maxXY
+        if (x < 0 || (long) x > maxXY) {
+            xInvalid = true;
+        }
+
+        // 4. 校验Y：非负 + 不超出maxXY
+        if (y < 0 || (long) y > maxXY) {
+            yInvalid = true;
+        }
+
+        // 5. 组合X/Y的非法标识
+        if (xInvalid && yInvalid) {
+            return "xy";
+        } else if (xInvalid) {
+            return "x";
+        } else if (yInvalid) {
+            return "y";
+        }
+
+        // 全合法返回空字符串
+        return "";
+    }
+
+
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/util/StyleRgbaUtil.java ==========
+
+package com.moonsail.weather.util;
+
+import java.awt.*;
+import java.awt.image.BufferedImage;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+
+/**
+ * @program: weather-ship
+ * @description: 气象数据样式编码工具
+ * @author: 席璐伟
+ * @create: 2025-11-26 10:47
+ **/
+public class StyleRgbaUtil {
+    // 图片固定参数
+    public static final int WIDTH = 257;    // 总宽度
+    public static final int HEIGHT = 265;   // 总高度
+    public static final int HEADER_ROWS = 8; // 头部行数
+    public static final int DATA_ROWS = HEIGHT - HEADER_ROWS; // 数据区行数（257）
+    // 高斯核（3x3）
+    private static final float[][] GAUSSIAN_KERNEL = {{1, 2, 1}, {2, 4, 2}, {1, 2, 1}};
+    private static final float KERNEL_SUM = 16.0f;
+
+    /**
+     * 1. 头部编码：28个float32（小端）→ RGB像素（2/4/2位编码）
+     * @param uMin 瓦片内u10最小值
+     * @param uMax 瓦片内u10最大值
+     * @param vMin 瓦片内v10最小值
+     * @param vMax 瓦片内v10最大值
+     * @return 头部第0行的RGBA数组（257个像素）
+     */
+    public static int[] encodeHeader(float uMin, float uMax, float vMin, float vMax) {
+        // 28个float32值（与Python一致：uMin/uMax/vMin/vMax/minB/maxB + 22个0）
+        float[] headerVals = new float[28];
+        headerVals[0] = uMin;
+        headerVals[1] = uMax;
+        headerVals[2] = vMin;
+        headerVals[3] = vMax;
+        headerVals[4] = 0.0f; // minB固定0
+        headerVals[5] = 0.0f; // maxB固定0
+
+        // 转换为小端字节数组
+        ByteBuffer byteBuffer = ByteBuffer.allocate(headerVals.length * 4)
+                .order(ByteOrder.LITTLE_ENDIAN);
+        for (float val : headerVals) {
+            byteBuffer.putFloat(val);
+        }
+        byte[] byteView = byteBuffer.array();
+
+        // 字节→RGB像素（每字节对应4个像素，2/4/2位拆分）
+        int[] headerRow = new int[WIDTH];
+        for (int i = 0; i < byteView.length; i++) {
+            int baseX = i * 4;
+            if (baseX + 3 >= WIDTH) break;
+
+            byte b = byteView[i];
+            int rBits = (b >> 6) & 0x03; // 高2位
+            int gBits = (b >> 2) & 0x0F; // 中4位
+            int bBits = b & 0x03;        // 低2位
+
+            // 编码为0-255（R=*64，G=*16，B=*64）
+            int r = rBits * 64;
+            int g = gBits * 16;
+            int bVal = bBits * 64;
+            int rgba = new Color(r, g, bVal, 255).getRGB();
+
+            // 每字节填充4个像素
+            for (int repeat = 0; repeat < 4; repeat++) {
+                headerRow[baseX + repeat] = rgba;
+            }
+        }
+
+        // 填充剩余像素为黑色不透明
+        for (int x = 0; x < WIDTH; x++) {
+            if (headerRow[x] == 0) {
+                headerRow[x] = new Color(0, 0, 0, 255).getRGB();
+            }
+        }
+        return headerRow;
+    }
+
+    /**
+     * 2. 最近邻采样：像素坐标→源网格u/v值
+     * @param tileBbox 瓦片经纬度范围（[west, south, east, north]）
+     * @param lats 源数据纬度数组（北→南）
+     * @param lons 源数据经度数组（0~360）
+     * @param u10 源数据u10网格（二维数组）
+     * @param v10 源数据v10网格（二维数组）
+     * @param tx 像素X坐标（0~256）
+     * @param dataY 数据区行索引（0~256）
+     * @return [uVal, vVal]，NaN表示无效值
+     */
+    public static float[] nearestNeighborSample(
+            double[] tileBbox, float[] lats, float[] lons,
+            float[][] u10, float[][] v10, int tx, int dataY
+    ) {
+        double lonWest = tileBbox[0], latSouth = tileBbox[1];
+        double lonEast = tileBbox[2], latNorth = tileBbox[3];
+
+        // 像素中心相对位置（0~1）
+        float fracX = (tx + 0.5f) / WIDTH;
+        float fracY = (dataY + 0.5f) / DATA_ROWS;
+
+        // 计算像素中心经纬度（复刻Python Web Mercator Y反算逻辑）
+        double yMercNorth = Math.log(Math.tan(Math.PI / 4 + Math.toRadians(latNorth) / 2));
+        double yMercSouth = Math.log(Math.tan(Math.PI / 4 + Math.toRadians(latSouth) / 2));
+        double yMerc = yMercNorth - (yMercNorth - yMercSouth) * fracY;
+        double latRad = 2 * Math.atan(Math.exp(yMerc)) - Math.PI / 2;
+        float lat = (float) Math.toDegrees(latRad);
+        float lon = (float) (lonWest + (lonEast - lonWest) * fracX);
+        float lon360 = (float) (((lon % 360) + 360) % 360); // 确保结果为正数
+
+        // 源网格参数
+        int gridHeight = u10.length;
+        int gridWidth = u10[0].length;
+        float latMin = lats[lats.length - 1]; // 纬度北→南，最小值在最后
+        float latMax = lats[0];               // 纬度最大值在最前
+        float lonMin = lons[0];
+        float lonMax = lons[lons.length - 1];
+        float lonPerPixel = (gridWidth > 1) ? (lonMax - lonMin) / (gridWidth - 1) : 0;
+        float latPerPixel = (gridHeight > 1) ? (latMax - latMin) / (gridHeight - 1) : 0;
+
+        if (lonPerPixel <= 0 || latPerPixel <= 0) {
+            return new float[]{Float.NaN, Float.NaN};
+        }
+
+        // 计算源网格浮点索引
+        float fx = (lon360 - lonMin) / lonPerPixel;
+        float fy = (latMax - lat) / latPerPixel; // 北→南对应网格Y轴
+
+        // 边界检查（纬度不环绕，经度环绕）
+        if (fy < 0 || fy > gridHeight - 1) {
+            return new float[]{Float.NaN, Float.NaN};
+        }
+
+        // 最近邻索引（经度取模处理环绕）
+        int xRound = Math.round(fx);
+        int xNn = ((xRound % gridWidth) + gridWidth) % gridWidth; // 确保结果为正数
+        int yNn = Math.max(0, Math.min(gridHeight - 1, Math.round(fy)));
+
+        // 添加额外的边界检查
+        if (xNn < 0 || xNn >= gridWidth || yNn < 0 || yNn >= gridHeight) {
+            return new float[]{Float.NaN, Float.NaN};
+        }
+
+        // 返回u/v值（可能为NaN）
+        return new float[]{u10[yNn][xNn], v10[yNn][xNn]};
+    }
+
+    /**
+     * 3. 高斯平滑（带权，忽略透明邻居，复刻Python逻辑）
+     * @param image 待平滑的图像（257x265）
+     */
+    public static void gaussianSmooth(BufferedImage image) {
+        // 复制数据区（避免边算边改）
+        int[][] dataCopy = new int[DATA_ROWS][WIDTH];
+        for (int y = HEADER_ROWS; y < HEIGHT; y++) {
+            int dataY = y - HEADER_ROWS;
+            for (int x = 0; x < WIDTH; x++) {
+                dataCopy[dataY][x] = image.getRGB(x, y);
+            }
+        }
+
+        // 遍历数据区每个像素
+        for (int dataY = 0; dataY < DATA_ROWS; dataY++) {
+            for (int x = 0; x < WIDTH; x++) {
+                int originalRgb = dataCopy[dataY][x];
+                int alpha = (originalRgb >> 24) & 0xFF;
+                if (alpha == 0) continue; // 透明像素不处理
+
+                // 3x3邻域加权计算
+                float rSum = 0, gSum = 0, weightSum = 0;
+                for (int ky = -1; ky <= 1; ky++) {
+                    for (int kx = -1; kx <= 1; kx++) {
+                        // 邻域坐标（nearest边界处理）
+                        int ny = dataY + ky;
+                        int nx = x + kx;
+                        ny = Math.max(0, Math.min(DATA_ROWS - 1, ny));
+                        nx = Math.max(0, Math.min(WIDTH - 1, nx));
+
+                        int neighborRgb = dataCopy[ny][nx];
+                        int neighborAlpha = (neighborRgb >> 24) & 0xFF;
+                        if (neighborAlpha == 0) continue; // 忽略透明邻居
+
+                        // 高斯权重
+                        float weight = GAUSSIAN_KERNEL[ky + 1][kx + 1];
+                        // 提取R/G通道
+                        int r = (neighborRgb >> 16) & 0xFF;
+                        int g = (neighborRgb >> 8) & 0xFF;
+
+                        rSum += r * weight;
+                        gSum += g * weight;
+                        weightSum += weight;
+                    }
+                }
+
+                // 计算平滑后的值
+                int smoothR = (originalRgb >> 16) & 0xFF;
+                int smoothG = (originalRgb >> 8) & 0xFF;
+                if (weightSum > 0) {
+                    smoothR = Math.round(rSum / weightSum);
+                    smoothG = Math.round(gSum / weightSum);
+                }
+
+                // 写回图像（B=0，Alpha=255）
+                int smoothRgb = (255 << 24) | (clamp(smoothR) << 16) | (clamp(smoothG) << 8) | 0;
+                image.setRGB(x, dataY + HEADER_ROWS, smoothRgb);
+            }
+        }
+    }
+
+    /**
+     * 辅助：限制值在0-255
+     */
+    public static int clamp(int val) {
+        return Math.max(0, Math.min(255, val));
+    }
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/util/TileLonLatUtil.java ==========
+
+package com.moonsail.weather.util;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+
+/**
+ * @program: weather-ship
+ * @description: 瓦片经纬度工具
+ * @author: 席璐伟
+ * @create: 2025-11-26 10:46
+ **/
+public class TileLonLatUtil {
+
+    private static final double EARTH_RADIUS = 6378137.0;
+    private static final double MAX_MERCATOR = EARTH_RADIUS * Math.PI;
+
+    /**
+     * XYZ → 瓦片覆盖的经纬度范围（WGS84，[west, south, east, north]）
+     */
+    public static double[] tileToBbox(int x, int y, int z) {
+        double n = Math.pow(2, z);
+        // 经度范围（-180~180）
+        double lonWest = x / n * 360.0 - 180.0;
+        double lonEast = (x + 1) / n * 360.0 - 180.0;
+        // Web Mercator Y→纬度转换（北→南）
+        double latNorth = Math.toDegrees(2 * Math.atan(Math.exp(Math.PI * (1 - 2 * y / n))) - Math.PI / 2);
+        double latSouth = Math.toDegrees(2 * Math.atan(Math.exp(Math.PI * (1 - 2 * (y + 1) / n))) - Math.PI / 2);
+        // 精度优化（6位小数）
+        return new double[]{
+                round(lonWest, 6), round(latSouth, 6),
+                round(lonEast, 6), round(latNorth, 6)
+        };
+    }
+
+    /**
+     * 辅助：保留指定小数位数
+     */
+    private static double round(double value, int scale) {
+        return new BigDecimal(value).setScale(scale, RoundingMode.HALF_UP).doubleValue();
+    }
+
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/util/VectorCalculatorUtil.java ==========
+
+package com.moonsail.weather.util;
+
+import com.moonsail.weather.enums.WeatherType;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+
+/**
+ * @program: weather-ship
+ * @description:
+ * 气象矢量计算工具类：通过u、v分量计算风速和风向
+ *  - u：东西风分量（正=东风，负=西风）
+ *  - v：南北风分量（正=北风，负=南风）
+ * @author: 席璐伟
+ * @create: 2025-12-08 14:49
+ **/
+public class VectorCalculatorUtil {
+    /**
+     * 计算风速（保留4位小数）
+     * @param u 东西风分量（m/s）
+     * @param v 南北风分量（m/s）
+     * @return 风速（m/s，4位小数），无效值返回NaN
+     */
+    public static double calculateSpeed(Double u, Double v) {
+        // 处理无效值
+        if (u == null || v == null || Double.isNaN(u) || Double.isNaN(v)) {
+            return Double.NaN;
+        }
+        // 计算原始风速
+        double rawSpeed = Math.sqrt(u * u + v * v);
+        // 保留4位小数（四舍五入）
+        return new BigDecimal(rawSpeed)
+                .setScale(4, RoundingMode.HALF_UP)
+                .doubleValue();
+    }
+
+    /**
+     * 计算风向（保留4位小数，气象学标准）
+     * @param u 东西风分量（m/s）
+     * @param v 南北风分量（m/s）
+     * @return 风向（°，4位小数），静风返回-1，无效值返回NaN
+     */
+    public static double calculateDirection(Double u, Double v, String  type) {
+        // 处理无效值
+        if (u == null || v == null || Double.isNaN(u) || Double.isNaN(v)) {
+            return Double.NaN;
+        }
+
+        // 计算风速，判断静风（风速<0.5m/s）
+        double speed = calculateSpeed(u, v);
+        if (type.equals(WeatherType.WIND.getTypeCode())){
+            if (speed < 0.5) {
+                return -1; // 静风不保留小数，直接返回-1
+            }
+        }
+        if (type.equals(WeatherType.CURRENT.getTypeCode())){
+            if (speed < 0.05) {
+                return -1; // 静流标记
+            }
+        }
+
+        // 计算原始风向（弧度→角度）
+        double radian = Math.atan2(u, v);
+        double degree = Math.toDegrees(radian);
+        double rawDirection = (degree + 360) % 360; // 映射到0-360°
+
+        // 保留4位小数（四舍五入）
+        return new BigDecimal(rawDirection)
+                .setScale(4, RoundingMode.HALF_UP)
+                .doubleValue();
+    }
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/util/WeatherUtil.java ==========
+
+package com.moonsail.weather.util;
+
+public class WeatherUtil {
+
+    /**
+     * 根据经纬度计算 10x10 网格 ID
+     * 例如: 经度 120.5, 纬度 30.5 -> "G12_30"
+     */
+    public static String getGrid10x10(double latitude, double longitude) {
+        // 纬度范围 -90 ~ 90 -> 映射到 0 ~ 18
+        int latIndex = (int) Math.floor((latitude + 90) / 10);
+        // 经度范围 -180 ~ 180 -> 映射到 0 ~ 36
+        int lonIndex = (int) Math.floor((longitude + 180) / 10);
+
+        return String.format("G%02d_%02d", latIndex, lonIndex);
+    }
+
+    /**
+     * 根据网格 ID 生成子表名
+     * 例如: "G12_30" -> "grib_G12_30"
+     */
+    public static String getSubTableName(String gridId) {
+        return "grib_" + gridId;
+    }
+}
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/vo/MinioFileVO.java ==========
+
+package com.moonsail.weather.vo;
+
+import java.time.ZonedDateTime;
+
+
+public record MinioFileVO(
+        String fileName,    // 文件全路径名
+        long size,          // 大小 (字节)
+        String etag,        // ETag (通常是MD5)
+        boolean isDir,      // 是否是目录
+        ZonedDateTime lastModified // 最后修改时间
+){}
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/vo/WeatherTypeTwoDimensionVo.java ==========
+
+package com.moonsail.weather.vo;
+
+import com.baomidou.mybatisplus.annotation.TableField;
+import lombok.Data;
+
+/**
+ * @program: weather-ship
+ * @description:
+ * @author: 席璐伟
+ * @create: 2025-11-27 10:28
+ **/
+@Data
+public class WeatherTypeTwoDimensionVo {
+    private Double latitude;// 纬度
+
+    private Double longitude;// 经度
+
+    private Double weatherU;// 气象数据U分量
+
+    private Double weatherV;// 气象数据V分量
+}
+
+
+
+========== FILE: ./src/main/java/com/moonsail/weather/vo/WeatherVo.java ==========
+
+package com.moonsail.weather.vo;
+
+import com.moonsail.weather.entity.Location;
+import com.moonsail.weather.entity.WeatherScalarData;
+import com.moonsail.weather.entity.WeatherVectorData;
+import lombok.Data;
+
+import java.sql.Timestamp;
+
+/**
+ * @program: weather-ship
+ * @description:
+ * @author: 席璐伟
+ * @create: 2025-11-26 17:19
+ **/
+@Data
+public class WeatherVo {
+
+    private String time;
+
+    private Location location;// 位置
+
+    private WeatherVectorData wind;// 风矢量数据
+
+    private WeatherScalarData wave;// 浪数据
+
+    private WeatherScalarData swell;// 涌数据
+
+    private WeatherVectorData current;// 海流数据
+}
